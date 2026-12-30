@@ -45,6 +45,7 @@ export function laneStats(l: Lane): string {
 /** The panes as lines (used live and for the final snapshot). */
 export function renderPanes(lanes: Lane[], cols: number, height: number, tick = 0, leader = -1): string[] {
   const n = lanes.length;
+  if (!n) return [];
   const sep = t.hair(" │ ");
   const w = Math.max(18, Math.floor((cols - 1 - (n - 1) * 3) / n));
   const cells = lanes.map((l, i) => {

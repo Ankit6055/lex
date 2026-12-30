@@ -9,7 +9,7 @@ import { createIO, closeIO, startSpinner, stopSpinner, writeWhenIdle } from "./i
 import { createApprover } from "./approval.ts";
 import { createSession, type Session } from "./session.ts";
 import { NoKeyError, suggestedModels } from "./models.ts";
-import { login, redact, saveConfig } from "./auth.ts";
+import { LoginCancelledError, login, redact, saveConfig } from "./auth.ts";
 import { loadContext } from "./context.ts";
 import { createRenderer, formatFooter } from "./render.ts";
 import { getTodoList, renderTodos } from "./tools/todo.ts";
@@ -17,17 +17,19 @@ import { getTodoList, renderTodos } from "./tools/todo.ts";
 export interface ReplOptions { root: string; model?: string; mode: ApprovalMode; maxSteps?: number }
 
 const HELP = `Commands
-  /model [spec|n]  show the model and a numbered list, or switch (history is kept)
-  /undo            put back the files changed in the last turn
-  /clear           start a fresh conversation
-  /memory          show .lex/memory.md
-  /todo            show the current todo list
-  /usage           tokens, steps and time for this session
-  /yolo            toggle: allow everything without asking
-  /readonly        toggle: refuse writes, edits and non-safe bash
-  /login           save an API key
-  /help            this list
-  /exit            quit (or Ctrl-D)
+  /model [spec|n]    show the model and a numbered list, or switch (history is kept)
+  /undo              put back the files changed in the last turn
+  /clear, /new       start a fresh conversation
+  /memory            show .lex/memory.md
+  /remember <fact>   save a durable fact to project memory (or: # fact)
+  /todo              show the current todo list
+  /usage             tokens, steps and time for this session
+  /plan, /readonly   toggle: refuse writes, edits and non-safe bash
+  /edits             toggle: allow writes and edits without asking (still asks for bash)
+  /yolo              toggle: allow everything without asking
+  /login             save an API key
+  /help              this list
+  /exit              quit (or Ctrl-D)
 Ctrl-C cancels a running turn, clears a typed line, or exits on an empty prompt.`;
 
 const tilde = (p: string) => (p.startsWith(homedir()) ? "~" + p.slice(homedir().length) : p);
@@ -40,15 +42,15 @@ async function readMemory(file: string): Promise<string> {
 /** Create the session; on a first run with no key, offer `login` right here. */
 async function startSession(o: ReplOptions, io: IO): Promise<Session> {
   const approver = createApprover(io, o.mode);
-  const make = () => createSession({ root: o.root, io, approver, model: o.model, maxSteps: o.maxSteps });
+  const make = (model = o.model) => createSession({ root: o.root, io, approver, model, maxSteps: o.maxSteps });
   try {
     return await make();
   } catch (e) {
     if (!(e instanceof NoKeyError && process.stdin.isTTY)) throw e;
     // First run with no key: go straight to login, then start.
     say(pc.yellow("No API key yet. Pick a provider and paste your key to get started (ctrl+c to cancel)."));
-    await login(io);
-    return make();
+    const providerId = await login(io);
+    return make(o.model ?? providerId);
   }
 }
 
@@ -81,11 +83,22 @@ export async function runRepl(o: ReplOptions): Promise<void> {
   };
   process.on("SIGINT", onSigint);
 
+  const remember = async (fact: string) => {
+    if (!fact) return say(pc.dim("Usage: /remember <fact> (or: # <fact>)"));
+    const tool = session.tools.remember as { execute?: (i: { fact: string }, o: unknown) => Promise<string> } | undefined;
+    const out = await tool?.execute?.({ fact }, { toolCallId: "user", messages: [] });
+    say(out ?? "Memory isn't available.");
+  };
+
   const commands: Record<string, (arg: string) => Promise<boolean | void>> = {
     async help() { say(HELP); },
     async exit() { return true; },
     async quit() { return true; },
     async clear() {
+      session.clear();
+      say(pc.dim("Conversation cleared."));
+    },
+    async new() {
       session.clear();
       say(pc.dim("Conversation cleared."));
     },
@@ -106,12 +119,14 @@ export async function runRepl(o: ReplOptions): Promise<void> {
     async undo() {
       const r = await session.undo();
       if (!r) return say(pc.dim("Nothing to undo: no turn has changed files yet."));
-      say(`Undid "${r.label}": ${[...r.restored.map((f) => `restored ${f}`), ...r.removed.map((f) => `removed ${f}`)].join(", ")}`);
+      const changes = [...r.restored.map((f) => `restored ${f}`), ...r.removed.map((f) => `removed ${f}`)];
+      say(`Undid "${r.label}": ${changes.length ? changes.join(", ") : "files were already at this checkpoint"}`);
     },
     async memory() {
       const memory = await readMemory(session.memoryPath);
       say(memory || pc.dim("(no memory yet; the agent saves durable facts with `remember`)"));
     },
+    async remember(arg) { await remember(arg); },
     async todo() {
       const items = session.tools.todo ? getTodoList(session.tools.todo) : [];
       say(items.length ? renderTodos(items) : pc.dim("(no todos)"));
@@ -124,11 +139,25 @@ export async function runRepl(o: ReplOptions): Promise<void> {
       session.approver.setMode(session.approver.mode === "yolo" ? "ask" : "yolo");
       say(`Mode: ${pc.yellow(session.approver.mode)}`);
     },
+    async edits() {
+      session.approver.setMode(session.approver.mode === "edits" ? "ask" : "edits");
+      say(`Mode: ${pc.yellow(session.approver.mode)}`);
+    },
+    async plan() {
+      session.approver.setMode(session.approver.mode === "readonly" ? "ask" : "readonly");
+      say(`Mode: ${pc.yellow(session.approver.mode)}`);
+    },
     async readonly() {
       session.approver.setMode(session.approver.mode === "readonly" ? "ask" : "readonly");
       say(`Mode: ${pc.yellow(session.approver.mode)}`);
     },
-    async login() { await login(io); },
+    async login() {
+      try { await login(io); }
+      catch (e) {
+        if (e instanceof LoginCancelledError) say(pc.dim(e.message));
+        else throw e;
+      }
+    },
   };
 
   try {
@@ -137,6 +166,11 @@ export async function runRepl(o: ReplOptions): Promise<void> {
       if (line === null) break; // Ctrl-D, or Ctrl-C on an empty prompt
       const input = line.trim();
       if (!input) continue;
+
+      if (input.startsWith("#")) {
+        await remember(input.slice(1).trim());
+        continue;
+      }
 
       if (input.startsWith("/")) {
         const [name = "", ...rest] = input.slice(1).split(/\s+/);

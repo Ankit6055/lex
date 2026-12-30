@@ -30,16 +30,42 @@ export function decodeKeys(data: string): KeyEvent[] {
     if (ch === "\x1b") {
       const next = data[i + 1];
       if (next === undefined) { out.push({ key: { name: "escape", sequence: "\x1b" } }); i++; continue; }
-      if (next === "[" || next === "O") {
-        // CSI / SS3: ESC [ params final
+      if (next === "]") {
+        // OSC sequence (e.g. terminal color response): ESC ] ... (BEL | ESC \)
         let j = i + 2;
-        while (j < data.length && /[0-9;]/.test(data[j]!)) j++;
-        const final = data[j] ?? "";
+        while (j < data.length) {
+          if (data[j] === "\x07") { j++; break; }
+          if (data[j] === "\x1b" && data[j + 1] === "\\") { j += 2; break; }
+          j++;
+        }
+        i = j;
+        continue;
+      }
+      if (next === "[" || next === "O") {
+        // ECMA-48 CSI / SS3: ESC [ params(0x30-0x3F) intermediates(0x20-0x2F) final(0x40-0x7E)
+        let j = i + 2;
+        while (j < data.length && /[0-9:;<=>?]/.test(data[j]!)) j++;
         const params = data.slice(i + 2, j);
-        const seq = data.slice(i, j + 1);
-        i = j + 1;
-        const mods = params.includes(";") ? Number(params.split(";")[1]) - 1 : 0; // xterm: 1 + shift(1) + alt(2) + ctrl(4)
-        const base = params.split(";")[0] ?? "";
+        while (j < data.length && /[ -/]/.test(data[j]!)) j++;
+        const final = data[j] ?? "";
+        const seq = data.slice(i, j < data.length ? j + 1 : j);
+        i = j < data.length ? j + 1 : j;
+        if (!final || /^[<=>?]/.test(params)) continue; // private CSI (SGR mouse, DA, etc.): ignore cleanly
+        const parts = params.split(";");
+        const base = parts[0] ?? "";
+        const mods = parts.length > 1 ? Math.max(0, Number(parts[1]) - 1) : 0; // xterm: 1 + shift(1) + alt(2) + ctrl(4)
+        if (final === "u") {
+          // Kitty keyboard protocol (e.g. Shift+Enter: ESC [ 13 ; 2 u)
+          const codepoint = Number(base.split(":")[0]);
+          if (codepoint === 13) out.push({ str: "\r", key: { name: "return", sequence: seq, shift: !!(mods & 1), meta: !!(mods & 2), ctrl: !!(mods & 4) } });
+          else if (codepoint === 27) out.push({ key: { name: "escape", sequence: seq } });
+          continue;
+        }
+        if (final === "~" && base === "27" && parts[2] === "13") {
+          // xterm modifyOtherKeys Enter (e.g. Shift+Enter: ESC [ 27 ; 2 ; 13 ~)
+          out.push({ str: "\r", key: { name: "return", sequence: seq, shift: !!(mods & 1), meta: !!(mods & 2), ctrl: !!(mods & 4) } });
+          continue;
+        }
         const name = final === "~" ? CSI[`${base}~`] : CSI[final];
         if (!name) continue;
         out.push({ key: { name, sequence: seq, shift: final === "Z" || !!(mods & 1), meta: !!(mods & 2), ctrl: !!(mods & 4) } });

@@ -103,7 +103,12 @@ export async function grepJs(realRoot: string, target: string, pattern: string, 
   } catch (e) {
     return { matches: [], total: 0, error: `Error: invalid regex ${JSON.stringify(pattern)}: ${(e as Error).message}` };
   }
-  const filter = makeGlobFilter(glob);
+  let filter: (rel: string) => boolean;
+  try {
+    filter = makeGlobFilter(glob);
+  } catch (e) {
+    return { matches: [], total: 0, error: `Error: invalid glob ${JSON.stringify(glob)}: ${(e as Error).message}` };
+  }
   const matches: GrepMatch[] = [];
   let total = 0;
 
@@ -159,6 +164,7 @@ export function grepRg(
   glob?: string,
   abortSignal?: AbortSignal,
 ): Promise<GrepResult> {
+  if (abortSignal?.aborted) return Promise.resolve({ matches: [], total: 0 });
   return new Promise((resolve) => {
     const args = ["--line-number", "--no-heading", "--with-filename", "--null", "--color", "never"];
     for (const d of IGNORED_DIRS) args.push("--glob", `!${d}`);

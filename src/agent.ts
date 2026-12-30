@@ -66,9 +66,10 @@ export function compactHistory(messages: ModelMessage[]): ModelMessage[] {
     if (m.role !== "tool") continue;
     for (const p of m.content) {
       if (p.type !== "tool-result") continue;
-      const out = p.output as { type?: string; value?: unknown };
-      const value = out && "value" in out ? out.value : out;
-      results.set(p.toolCallId, short(String(typeof value === "string" ? value : JSON.stringify(value)).split("\n")[0], 120));
+      const out = p.output as { type?: string; value?: unknown; reason?: string } | undefined;
+      const value = out && "value" in out ? out.value : out?.type === "execution-denied" ? (out.reason ?? "denied") : out;
+      const text = value === undefined ? "" : typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+      if (text) results.set(p.toolCallId, short(text.split("\n")[0], 120));
     }
   }
   const out: ModelMessage[] = [];
@@ -108,8 +109,14 @@ export async function runTurn(
   let error: unknown;
   let aborted = false;
 
-  const result = await agent.stream({ messages, abortSignal: o.signal });
+  if (o.signal?.aborted) {
+    usage.ms = Date.now() - start;
+    return { responseMessages: [], text: "", usage, aborted: true };
+  }
+
+  let result: Awaited<ReturnType<LexAgent["stream"]>> | undefined;
   try {
+    result = await agent.stream({ messages, abortSignal: o.signal });
     for await (const c of result.fullStream) {
       o.onChunk?.(c);
       if (c.type === "tool-call") usage.toolCalls++;
@@ -136,10 +143,10 @@ export async function runTurn(
 
   if (aborted || o.signal?.aborted) {
     // Keep whatever finished before the abort so history stays consistent.
-    const responseMessages = await Promise.resolve(result.responseMessages).catch(() => []);
+    const responseMessages = result ? await Promise.resolve(result.responseMessages).catch(() => []) : [];
     return { responseMessages, text: "", usage, aborted: true };
   }
-  if (error) throw new Error(redact(errorMessage(error)));
+  if (error || !result) throw new Error(redact(errorMessage(error ?? "stream failed")));
 
   const [responseMessages, text] = await Promise.all([result.responseMessages, result.text]);
   return { responseMessages, text, usage, aborted: false };

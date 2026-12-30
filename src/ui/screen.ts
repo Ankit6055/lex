@@ -40,7 +40,9 @@ export class Screen {
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.stdin.setRawMode(true);
+    if (typeof this.stdin.setRawMode === "function") {
+      try { this.stdin.setRawMode(true); } catch { /* ignore */ }
+    }
     this.stdin.setEncoding("utf8");
     this.stdin.resume();
     this.stdin.on("data", this.onData);
@@ -109,9 +111,10 @@ export class Screen {
     this.rows = lines.length;
     this.caretRow = Math.max(0, lines.length - 1);
     if (v.cursor && lines.length) {
-      const row = v.cursor.row + head.length;
+      const row = Math.max(0, Math.min(lines.length - 1, v.cursor.row + head.length));
+      const col = Math.max(0, Math.min(max, v.cursor.col));
       const up = lines.length - 1 - row;
-      buf += (up > 0 ? `\x1b[${up}A` : "") + "\r" + (v.cursor.col > 0 ? `\x1b[${v.cursor.col}C` : "") + "\x1b[?25h";
+      buf += (up > 0 ? `\x1b[${up}A` : "") + "\r" + (col > 0 ? `\x1b[${col}C` : "") + "\x1b[?25h";
       this.caretRow = row;
     }
     this.out.write(buf);
@@ -136,8 +139,9 @@ export class Screen {
       this.partial = this.partial.slice(nl + 1);
     }
     const max = this.cols - 1;
-    if (width(this.partial) > max) {
+    while (width(this.partial) > max) {
       const rows = wrapPlain(this.partial, max);
+      if (rows.length <= 1) break;
       done.push(...rows.slice(0, -1).map((r) => r.text.trimEnd()));
       this.partial = this.wrapIndent + rows[rows.length - 1]!.text;
     }

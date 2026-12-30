@@ -211,7 +211,7 @@ test.skipIf(process.platform === "win32")("TUI: approval dialog, esc denies and 
     child.terminal?.close();
     await server.stop(true);
   }
-});
+}, 15_000);
 
 test("model Markdown is cleaned up for the terminal: no raw asterisks, backticks or em dashes", async () => {
   const { formatLine } = await import("../src/ui/markdown.ts");

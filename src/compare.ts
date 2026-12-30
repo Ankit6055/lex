@@ -1,6 +1,6 @@
 // `lex compare`: the same task on N models, each in its own throwaway copy of the project.
 import { cp, mkdtemp, mkdir, appendFile, symlink, stat, readFile } from "node:fs/promises";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -63,8 +63,40 @@ async function detectCheck(root: string): Promise<string | undefined> {
 
 async function runCheck(dir: string, command: string): Promise<{ ok: boolean; output: string }> {
   return new Promise((resolve) => {
-    execFile("sh", ["-c", command], { cwd: dir, timeout: 120_000, maxBuffer: 16 << 20, env: { ...process.env, CI: "1" } }, (err, stdout, stderr) =>
-      resolve({ ok: !err, output: capTail(`${stdout}${stderr}`.trim(), 2000) }));
+    const useGroup = process.platform !== "win32";
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, {
+        shell: true,
+        cwd: dir,
+        detached: useGroup,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, CI: "1" },
+      });
+    } catch (err) {
+      resolve({ ok: false, output: (err as Error).message });
+      return;
+    }
+    let out = "";
+    const onData = (chunk: Buffer | string) => {
+      out += chunk.toString();
+      if (out.length > 50_000) out = out.slice(out.length - 20_000);
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (useGroup && child.pid !== undefined) process.kill(-child.pid, "SIGTERM");
+        else child.kill("SIGTERM");
+      } catch { /* ignore */ }
+    }, 120_000);
+    child.on("error", (err) => { clearTimeout(timer); resolve({ ok: false, output: err.message }); });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ ok: !timedOut && code === 0, output: capTail(out.trim(), 2000) });
+    });
   });
 }
 
@@ -85,7 +117,7 @@ const git = (dir: string, ...args: string[]) =>
 async function makeCopy(root: string, spec: string): Promise<string> {
   const slug = spec.replace(/[^a-zA-Z0-9.-]+/g, "-").slice(0, 60);
   const dir = await mkdtemp(path.join(tmpdir(), `lex-${slug}-`));
-  await cp(root, dir, { recursive: true, filter: (src) => !SKIP.has(path.basename(src)) || src === root });
+  await cp(root, dir, { recursive: true, verbatimSymlinks: true, filter: (src) => !SKIP.has(path.basename(src)) || src === root });
   await git(dir, "init", "-q");
   // Dependencies: link instead of copying, and keep the link out of the diff.
   const nm = path.join(root, "node_modules");
@@ -214,12 +246,16 @@ export async function runCompare(o: CompareOptions): Promise<void> {
   }
 
   let results: Outcome[];
+  let stopped = false;
   try {
     results = await Promise.all(o.models.map((m, i) => runOne(o, m, controller.signal, lanes[i]!, {
       check,
       log: live ? undefined : (line) => say(`${labels[i]} ${line}`),
       changed: () => view?.render(),
     })));
+  } catch (e) {
+    if (view && !stopped) { stopped = true; view.stop(-1); }
+    throw e;
   } finally {
     process.off("SIGINT", stop);
   }
@@ -231,7 +267,7 @@ export async function runCompare(o: CompareOptions): Promise<void> {
   const cheapest = priced.length ? priced.reduce((a, b) => (b.r.cost! < a.r.cost! ? b : a)) : undefined;
 
   const out = (s = "") => process.stdout.write(s + "\n");
-  if (view) out(view.stop(fastest?.i ?? -1).join("\n"));
+  if (view && !stopped) { stopped = true; out(view.stop(fastest?.i ?? -1).join("\n")); }
   out();
   out(table([
     ["#", "model", "result", "check", "steps", "tools", "tokens in/out", "cost", "time", "files changed"],

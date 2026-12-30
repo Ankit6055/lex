@@ -1,5 +1,6 @@
 // The model layer: what makes the model swappable. Specs like `groq:openai/gpt-oss-120b` are
 // resolved against the provider registry (src/providers.ts) using your own keys.
+import { createHash } from "node:crypto";
 import type { ModelInfo, ProviderId, ResolvedModel } from "./types.ts";
 import { BUILTIN_PROVIDERS, baseURLOf, buildModel, fetchModelIds, type ProviderDef } from "./providers.ts";
 import { getKey, getProviders, readConfig } from "./auth.ts";
@@ -66,17 +67,23 @@ export function parseSpec(
   providers: ProviderDef[] = BUILTIN_PROVIDERS,
 ): { provider: ProviderId; id: string } {
   const s = spec.trim();
-  const known = (p: string) => providers.some((d) => d.id === p);
+  if (!s) {
+    throw new ModelError(`Empty model spec. Use provider:id, e.g. gateway:${DEFAULTS.gateway} or groq:${DEFAULTS.groq}.`);
+  }
+  const findProvider = (p: string) =>
+    providers.find((d) => d.id === p) ?? providers.find((d) => d.id.toLowerCase() === p.toLowerCase());
   const colon = s.indexOf(":");
   if (colon > 0 && !s.slice(0, colon).includes("/")) {
-    const provider = s.slice(0, colon);
-    const id = s.slice(colon + 1);
-    if (!known(provider)) {
-      throw new ModelError(`Unknown provider "${provider}". Known: ${providers.map((d) => d.id).join(", ")}.`);
+    const rawProvider = s.slice(0, colon).trim();
+    const id = s.slice(colon + 1).trim();
+    const found = findProvider(rawProvider);
+    if (!found) {
+      throw new ModelError(`Unknown provider "${rawProvider}". Known: ${providers.map((d) => d.id).join(", ")}.`);
     }
-    return { provider, id: provider === "anthropic" ? toAnthropicClaude(id) : id };
+    return { provider: found.id, id: found.id === "anthropic" ? toAnthropicClaude(id) : id };
   }
-  if (known(s)) return { provider: s, id: "" };
+  const bare = findProvider(s);
+  if (bare) return { provider: bare.id, id: "" };
   if (s.includes("/")) return { provider: "gateway", id: s };
   for (const b of BARE_PREFIXES) {
     if (!b.test.test(s)) continue;
@@ -87,14 +94,46 @@ export function parseSpec(
 }
 
 const liveCache = new Map<string, Promise<string[] | undefined>>();
-/** Live model ids for a provider, cached for the session. `undefined` if the catalog is unreachable. */
+
+function liveCacheKey(p: ProviderDef, apiKey: string | undefined): string {
+  const keyHash = apiKey ? createHash("sha256").update(apiKey).digest("hex").slice(0, 12) : "";
+  return `${p.id}\0${baseURLOf(p) ?? ""}\0${keyHash}`;
+}
+
+/** Clear cached live model catalogs (useful in tests or after refreshing credentials). */
+export function clearLiveModelCache(): void {
+  liveCache.clear();
+}
+
+/** Live model ids for a provider, cached for the session. `undefined` if the catalog is unreachable (not cached). */
 export function liveModels(p: ProviderDef, apiKey: string | undefined, ms = 5000): Promise<string[] | undefined> {
-  let cached = liveCache.get(p.id);
+  const key = liveCacheKey(p, apiKey);
+  let cached = liveCache.get(key);
   if (!cached) {
-    cached = fetchModelIds(p, apiKey, ms).catch(() => undefined);
-    liveCache.set(p.id, cached);
+    cached = fetchModelIds(p, apiKey, ms).catch(() => {
+      liveCache.delete(key);
+      return undefined;
+    });
+    liveCache.set(key, cached);
   }
   return cached;
+}
+
+const NON_CHAT_MODEL = /(?:^|[-/_:])(?:embed|embedding|whisper|tts|dall-e|imagen|veo|moderation|audio|realtime|transcribe|rerank|babbage|davinci|sora|speech|vision-preview)(?:$|[-/_:\d])/i;
+
+/** Pick a sensible chat/language model from `live` when none of `p.models` appear verbatim. */
+export function pickLiveFallback(p: ProviderDef, live: string[]): string | undefined {
+  if (!live.length) return undefined;
+  const chat = live.filter((m) => !NON_CHAT_MODEL.test(m));
+  const pool = chat.length ? chat : live;
+  for (const candidate of p.models) {
+    const family = candidate.replace(/[-._]\d.*$/, "").toLowerCase();
+    if (family.length >= 3) {
+      const hit = pool.find((m) => m.toLowerCase().startsWith(family));
+      if (hit) return hit;
+    }
+  }
+  return pool[0];
 }
 
 /** Up to `n` candidates closest to `query` (substring hits first, then edit distance). */
@@ -131,21 +170,40 @@ async function keysFor(providers: ProviderDef[]): Promise<Record<ProviderId, str
 }
 
 /** Catalogs complete enough that an unknown id is almost certainly a typo. */
-const STRICT_CATALOGS = new Set(["gateway", "openrouter"]);
+export const STRICT_CATALOGS = new Set(["gateway", "openrouter"]);
 
 /**
  * Resolution order: spec arg (--model) → LEX_MODEL → config.json defaultModel →
  * the first (non-local) provider you have a key for, in registry order.
+ * If the saved config.json defaultModel points to an unkeyed or removed provider while another
+ * provider is configured, fall back to that configured provider instead of failing startup.
  */
 export async function resolveModel(spec?: string): Promise<ResolvedModel> {
   const providers = await getProviders();
   const keys = await keysFor(providers);
-  const chosen = spec || process.env.LEX_MODEL || (await readConfig()).defaultModel;
+  const explicit = spec?.trim() || process.env.LEX_MODEL?.trim() || undefined;
+  const saved = !explicit ? (await readConfig()).defaultModel?.trim() || undefined : undefined;
 
-  let providerId: ProviderId, id: string;
-  if (chosen) {
-    ({ provider: providerId, id } = parseSpec(chosen, (p) => !!keys[p], providers));
-  } else {
+  let providerId: ProviderId | undefined;
+  let id = "";
+
+  if (explicit) {
+    ({ provider: providerId, id } = parseSpec(explicit, (p) => !!keys[p], providers));
+  } else if (saved) {
+    try {
+      const parsed = parseSpec(saved, (p) => !!keys[p], providers);
+      const savedProvider = providers.find((d) => d.id === parsed.provider);
+      // Use saved defaultModel if its provider needs no key (local/custom) or currently has a key.
+      if (savedProvider && (!savedProvider.env || keys[savedProvider.id])) {
+        providerId = parsed.provider;
+        id = parsed.id;
+      }
+    } catch {
+      // Stale/removed provider in config.json: fall through to configured providers.
+    }
+  }
+
+  if (!providerId) {
     const first = providers.find((p) => !p.local && keys[p.id]);
     if (!first) throw new NoKeyError();
     providerId = first.id;
@@ -160,11 +218,16 @@ export async function resolveModel(spec?: string): Promise<ResolvedModel> {
 
   if (!id) {
     const live = await liveModels(p, apiKey);
-    id = p.models.find((m) => live?.includes(m)) ?? p.models[0] ?? live?.[0] ?? "";
+    id = (live?.length ? p.models.find((m) => live.includes(m)) ?? pickLiveFallback(p, live) : undefined)
+      ?? p.models[0]
+      ?? "";
     if (!id) {
+      if (p.local && live !== undefined) {
+        throw new ModelError(`${p.label} at ${baseURLOf(p)} is running, but has no models loaded. Pull or load a model first.`);
+      }
       throw new ModelError(p.local
         ? `Couldn't reach ${p.label} at ${baseURLOf(p)}. Start it, or set ${p.id.toUpperCase()}_BASE_URL.`
-        : `No default model for ${p.id}. Use ${p.id}:<model-id> (see: lex models).`);
+        : `No default model for ${p.id}. Use ${p.id}:<model-id> (see: ${lexCommand()} models).`);
     }
   } else if (STRICT_CATALOGS.has(p.id)) {
     const live = await liveModels(p, apiKey);

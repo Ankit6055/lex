@@ -43,10 +43,10 @@ export function toolOutcome(name: string, input: any, output: unknown): { status
       return { status: "ok", lines: [`${total ? total[1] : out.split("\n").filter((l) => /:\d+:/.test(l)).length} matches`] };
     }
     case "bash": {
-      const code = out.match(/^exit (\d+)/m)?.[1];
-      const body = out.replace(/^exit \d+\n?/m, "").split("\n").filter((l) => l.trim());
+      const code = out.match(/^exit (\d+)/)?.[1];
+      const body = out.replace(/^exit \d+\n?/, "").split("\n").filter((l) => l.trim());
       const tail = body.slice(-4).map((l) => t.shade(truncate(l, 100)));
-      const head = code === undefined ? (/timed out/i.test(out) ? t.coral("Timed out") : "Done") : code === "0" ? "exit 0" : t.coral(`exit ${code}`);
+      const head = code === undefined ? (/^timed out/i.test(out) ? t.coral("Timed out") : "Done") : code === "0" ? "exit 0" : t.coral(`exit ${code}`);
       return { status: code && code !== "0" ? "error" : "ok", lines: [body.length > 4 ? `${head} ${t.shade(`· ${body.length} lines`)}` : head, ...tail] };
     }
     case "write": return { status: "ok", lines: [`Wrote ${lines(input?.content)} lines`] };
