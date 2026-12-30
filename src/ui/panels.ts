@@ -62,15 +62,17 @@ export class ListPanel<T> implements Panel {
     }
     if (!items.length) lines.push(t.shade("   no matches"));
     const visible = items.slice(this.top, this.top + maxRows);
-    const labelW = Math.min(Math.max(...visible.map((i) => width(i.label)), 10) + 2, cols - 20);
+    const maxLabel = Math.max(10, cols - 20);
+    const labelW = Math.min(Math.max(...visible.map((i) => width(i.label)), 10) + 2, maxLabel);
+    const hintW = Math.max(0, cols - labelW - 8);
     visible.forEach((item, k) => {
       const i = this.top + k;
       const on = i === this.sel;
       const mark = this.o.multi ? (this.checked.has(item.value) ? holo("◆") : t.shade("◇")) + " " : "";
       const check = item.value === this.o.current ? t.aqua(" ✓") : "";
       const label = on ? bold(t.ink(item.label)) : t.mist(item.label);
-      const hint = item.hint ? t.shade(item.hint) : "";
-      lines.push(`${on ? bar(k, visible.length) : " "} ${mark}${pad(label + check, labelW)} ${truncate(hint, cols - labelW - 8)}`);
+      const hint = item.hint && hintW > 0 ? t.shade(item.hint) : "";
+      lines.push(`${on ? bar(k, visible.length) : " "} ${mark}${pad(label + check, labelW)} ${truncate(hint, hintW)}`);
     });
     if (items.length > this.top + maxRows) lines.push(t.shade(`   ↓ ${items.length - this.top - maxRows} more`));
     const keys = this.o.multi
@@ -87,9 +89,10 @@ export class ListPanel<T> implements Panel {
       case "up": this.sel = (this.sel - 1 + items.length) % Math.max(1, items.length); return;
       case "down": this.sel = (this.sel + 1) % Math.max(1, items.length); return;
       case "pageup": this.sel = Math.max(0, this.sel - (this.o.maxRows ?? 10)); return;
-      case "pagedown": this.sel = Math.min(items.length - 1, this.sel + (this.o.maxRows ?? 10)); return;
+      case "pagedown": this.sel = items.length ? Math.min(items.length - 1, this.sel + (this.o.maxRows ?? 10)) : 0; return;
       case "escape": this.done(null); return;
-      case "return": {
+      case "return":
+      case "enter": {
         if (this.o.multi) {
           if (this.checked.size === 0 && items[this.sel]) this.checked.add(items[this.sel]!.value);
           if (this.checked.size < (this.o.minSelected ?? 1)) { this.note = `pick at least ${this.o.minSelected}`; return; }
@@ -113,26 +116,103 @@ export class ListPanel<T> implements Panel {
 
 export class InputPanel implements Panel {
   private value = "";
+  private cursor = 0;
+  private pasting = false;
   constructor(private o: { title: string; subtitle?: string; mask?: boolean; placeholder?: string }, private done: (v: string | null) => void) {}
 
   render(cols: number): View {
-    const shown = this.o.mask ? "•".repeat(this.value.length) : this.value;
+    const shown = this.o.mask ? "•".repeat([...this.value].length) : this.value;
+    const beforeCursor = this.o.mask ? "•".repeat([...this.value.slice(0, this.cursor)].length) : this.value.slice(0, this.cursor);
+    const maxW = Math.max(8, cols - 5);
+    let display = shown;
+    let cursorCol = width(beforeCursor);
+    if (width(shown) > maxW) {
+      // Horizontal window around the cursor so long API keys stay readable and cursor stays in bounds.
+      const chars = [...shown];
+      const curIdx = [...beforeCursor].length;
+      let start = curIdx;
+      let w = 0;
+      while (start > 0) {
+        const cw = width(chars[start - 1]!);
+        if (w + cw > maxW - 1) break;
+        w += cw;
+        start--;
+      }
+      let end = start;
+      let totalW = 0;
+      while (end < chars.length) {
+        const cw = width(chars[end]!);
+        if (totalW + cw > maxW) break;
+        totalW += cw;
+        end++;
+      }
+      display = chars.slice(start, end).join("");
+      cursorCol = width(chars.slice(start, curIdx).join(""));
+    }
     const lines = [
       t.hair("─".repeat(cols - 1)),
       ` ${bold(t.ink(this.o.title))}${this.o.subtitle ? t.mist(`  ${this.o.subtitle}`) : ""}`,
-      ` ${t.ink("❯")} ${shown ? t.ink(shown) : t.shade(this.o.placeholder ?? "")}`,
+      ` ${t.ink("❯")} ${display ? t.ink(display) : t.shade(this.o.placeholder ?? "")}`,
       t.shade(" enter submit · esc cancel"),
     ];
-    return { lines, cursor: { row: 2, col: 3 + width(shown) } };
+    return { lines, cursor: { row: 2, col: 3 + cursorCol } };
+  }
+
+  private prevCharIndex(): number {
+    if (this.cursor <= 0) return 0;
+    const prev = this.value.charCodeAt(this.cursor - 1);
+    return prev >= 0xdc00 && prev <= 0xdfff && this.cursor >= 2 ? this.cursor - 2 : this.cursor - 1;
+  }
+
+  private nextCharIndex(): number {
+    if (this.cursor >= this.value.length) return this.value.length;
+    const cur = this.value.charCodeAt(this.cursor);
+    return cur >= 0xd800 && cur <= 0xdbff && this.cursor + 2 <= this.value.length ? this.cursor + 2 : this.cursor + 1;
   }
 
   onKey(str: string | undefined, key: Key): void {
-    if (key.name === "return") return this.done(this.value);
+    if (key.name === "paste-start") { this.pasting = true; return; }
+    if (key.name === "paste-end") { this.pasting = false; return; }
+    if (this.pasting) {
+      // Single-line input (e.g. API key): ignore pasted newlines instead of prematurely submitting.
+      if (str && !/[\r\n]/.test(str)) {
+        const clean = str.replace(/[\x00-\x1f\x7f]/g, "");
+        if (clean) {
+          this.value = this.value.slice(0, this.cursor) + clean + this.value.slice(this.cursor);
+          this.cursor += clean.length;
+        }
+      }
+      return;
+    }
+    if (key.name === "return" || key.name === "enter") return this.done(this.value);
     if (key.name === "escape" || (key.ctrl && key.name === "c")) return this.done(null);
-    if (key.name === "backspace") { this.value = this.value.slice(0, -1); return; }
-    if (key.ctrl && key.name === "u") { this.value = ""; return; }
-    if (isPrintable(str, key) || key.name === "paste-start" || key.name === "paste-end") {
-      if (str && isPrintable(str, key)) this.value += str;
+    if (key.name === "backspace") {
+      const prev = this.prevCharIndex();
+      this.value = this.value.slice(0, prev) + this.value.slice(this.cursor);
+      this.cursor = prev;
+      return;
+    }
+    if (key.name === "delete") {
+      const next = this.nextCharIndex();
+      this.value = this.value.slice(0, this.cursor) + this.value.slice(next);
+      return;
+    }
+    if (key.name === "left") { this.cursor = this.prevCharIndex(); return; }
+    if (key.name === "right") { this.cursor = this.nextCharIndex(); return; }
+    if (key.name === "home" || (key.ctrl && key.name === "a")) { this.cursor = 0; return; }
+    if (key.name === "end" || (key.ctrl && key.name === "e")) { this.cursor = this.value.length; return; }
+    if (key.ctrl && key.name === "u") { this.value = this.value.slice(this.cursor); this.cursor = 0; return; }
+    if (key.ctrl && key.name === "w") {
+      let i = this.cursor;
+      while (i > 0 && /\s/.test(this.value[i - 1]!)) i--;
+      while (i > 0 && !/\s/.test(this.value[i - 1]!)) i--;
+      this.value = this.value.slice(0, i) + this.value.slice(this.cursor);
+      this.cursor = i;
+      return;
+    }
+    if (isPrintable(str, key) && str) {
+      this.value = this.value.slice(0, this.cursor) + str + this.value.slice(this.cursor);
+      this.cursor += str.length;
     }
   }
 }
@@ -180,7 +260,7 @@ export class ApprovalPanel implements Panel {
     const opts = this.options();
     if (key.name === "up") this.sel = (this.sel + opts.length - 1) % opts.length;
     else if (key.name === "down" || key.name === "tab") this.sel = (this.sel + 1) % opts.length;
-    else if (key.name === "return") this.done(opts[this.sel]!.value);
+    else if (key.name === "return" || key.name === "enter") this.done(opts[this.sel]!.value);
     else if (key.name === "escape" || (key.ctrl && key.name === "c")) this.done("n");
     else if (str && /^[123]$/.test(str)) this.done(opts[Number(str) - 1]!.value);
     else if (str === "y") this.done("y");

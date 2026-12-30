@@ -69,6 +69,18 @@ export class Composer {
     return { start, end: nl < 0 ? this.text.length : nl };
   }
 
+  private prevChar(): number {
+    if (this.cursor <= 0) return 0;
+    const prev = this.text.charCodeAt(this.cursor - 1);
+    return prev >= 0xdc00 && prev <= 0xdfff && this.cursor >= 2 ? this.cursor - 2 : this.cursor - 1;
+  }
+
+  private nextChar(): number {
+    if (this.cursor >= this.text.length) return this.text.length;
+    const cur = this.text.charCodeAt(this.cursor);
+    return cur >= 0xd800 && cur <= 0xdbff && this.cursor + 2 <= this.text.length ? this.cursor + 2 : this.cursor + 1;
+  }
+
   private wordLeft(): number {
     let i = this.cursor;
     while (i > 0 && /\s/.test(this.text[i - 1]!)) i--;
@@ -105,7 +117,7 @@ export class Composer {
       if (key.name === "up") { this.menu.sel = (this.menu.sel - 1 + this.menu.items.length) % this.menu.items.length; return true; }
       if (key.name === "down") { this.menu.sel = (this.menu.sel + 1) % this.menu.items.length; return true; }
       if (key.name === "tab" && !key.shift) { this.applyMenu(); this.refreshMenu(); return true; }
-      if (key.name === "return" && !key.meta) {
+      if (key.name === "return" && !key.meta && !key.shift) {
         const item = this.applyMenu();
         if (item?.run) this.submit(); else this.refreshMenu();
         return true;
@@ -116,7 +128,7 @@ export class Composer {
     const { start, end } = this.lineBounds();
     switch (key.name) {
       case "return":
-        if (key.meta) { this.insert("\n"); return true; }                      // option/alt+enter
+        if (key.meta || key.shift) { this.insert("\n"); return true; }         // option/alt+enter or shift+enter
         if (this.text[this.cursor - 1] === "\\") {                             // backslash + enter
           this.text = this.text.slice(0, this.cursor - 1) + this.text.slice(this.cursor);
           this.cursor--;
@@ -128,15 +140,17 @@ export class Composer {
       case "enter": this.insert("\n"); return true;                             // ctrl+j
       case "backspace":
         if (key.meta || (key.ctrl && key.name === "backspace")) { const w = this.wordLeft(); this.text = this.text.slice(0, w) + this.text.slice(this.cursor); this.cursor = w; }
-        else if (this.cursor > 0) { this.text = this.text.slice(0, this.cursor - 1) + this.text.slice(this.cursor); this.cursor--; }
+        else if (this.cursor > 0) { const p = this.prevChar(); this.text = this.text.slice(0, p) + this.text.slice(this.cursor); this.cursor = p; }
         this.refreshMenu();
         return true;
-      case "delete":
-        this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + 1);
+      case "delete": {
+        const n = this.nextChar();
+        this.text = this.text.slice(0, this.cursor) + this.text.slice(n);
         this.refreshMenu();
         return true;
-      case "left": this.cursor = key.meta || key.ctrl ? this.wordLeft() : Math.max(0, this.cursor - 1); this.refreshMenu(); return true;
-      case "right": this.cursor = key.meta || key.ctrl ? this.wordRight() : Math.min(this.text.length, this.cursor + 1); this.refreshMenu(); return true;
+      }
+      case "left": this.cursor = key.meta || key.ctrl ? this.wordLeft() : this.prevChar(); this.refreshMenu(); return true;
+      case "right": this.cursor = key.meta || key.ctrl ? this.wordRight() : this.nextChar(); this.refreshMenu(); return true;
       case "home": this.cursor = start; return true;
       case "end": this.cursor = end; return true;
       case "up":
@@ -152,8 +166,8 @@ export class Composer {
       switch (key.name) {
         case "a": this.cursor = start; return true;
         case "e": this.cursor = end; return true;
-        case "b": this.cursor = Math.max(0, this.cursor - 1); return true;
-        case "f": this.cursor = Math.min(this.text.length, this.cursor + 1); return true;
+        case "b": this.cursor = this.prevChar(); return true;
+        case "f": this.cursor = this.nextChar(); return true;
         case "u": this.text = this.text.slice(0, start) + this.text.slice(this.cursor); this.cursor = start; this.refreshMenu(); return true;
         case "k": this.text = this.text.slice(0, this.cursor) + this.text.slice(end); this.refreshMenu(); return true;
         case "w": { const w = this.wordLeft(); this.text = this.text.slice(0, w) + this.text.slice(this.cursor); this.cursor = w; this.refreshMenu(); return true; }
@@ -185,7 +199,7 @@ export class Composer {
   /** The composer block: rule, prompt rows, rule. Cursor is relative to the first returned line. */
   render(cols: number, placeholder: string): { lines: string[]; cursor: { row: number; col: number } } {
     const rule = t.hair("─".repeat(cols - 1));
-    const inner = cols - 4;
+    const inner = Math.max(4, cols - 4);
     const lines = [rule];
     let cursor = { row: 1, col: 2 };
     if (!this.text) {
@@ -210,10 +224,11 @@ export class Composer {
     const top = Math.max(0, Math.min(sel - max + 1, items.length - max));
     const shown = items.slice(Math.max(0, top), Math.max(0, top) + max);
     const labelW = Math.min(Math.max(...shown.map((i) => width(i.label))) + 3, Math.floor(cols / 2));
+    const hintW = Math.max(0, cols - labelW - 5);
     return shown.map((item, k) => {
       const on = Math.max(0, top) + k === sel;
       const label = on ? bold(t.ink(item.label)) : t.mist(item.label);
-      return `${on ? bar(k, shown.length) : " "} ${pad(label, labelW)} ${t.shade(truncate(item.hint ?? "", cols - labelW - 5))}`;
+      return `${on ? bar(k, shown.length) : " "} ${pad(label, labelW)} ${t.shade(truncate(item.hint ?? "", hintW))}`;
     });
   }
 }

@@ -27,17 +27,17 @@ export function width(s: string): number {
 export function truncate(s: string, max: number): string {
   if (max <= 0) return "";
   if (width(s) <= max) return s;
-  let out = "", w = 0, i = 0;
+  let out = "", w = 0, i = 0, hasAnsi = false;
   while (i < s.length) {
     ANSI.lastIndex = i;
     const m = ANSI.exec(s);
-    if (m && m.index === i) { out += m[0]; i += m[0].length; continue; }
+    if (m && m.index === i) { out += m[0]; i += m[0].length; hasAnsi = true; continue; }
     const ch = String.fromCodePoint(s.codePointAt(i)!);
     const cw = charWidth(ch.codePointAt(0)!);
     if (w + cw > max - 1) break;
     out += ch; w += cw; i += ch.length;
   }
-  return out + "…\x1b[0m";
+  return hasAnsi ? out + "…\x1b[0m" : out + "…";
 }
 
 /** Pad with spaces to exactly `cols` visible columns (truncating if longer). */
@@ -51,6 +51,7 @@ export function pad(s: string, cols: number): string {
  * Returns each row and the string index where it starts, so a caret can be mapped onto rows.
  */
 export function wrapPlain(text: string, cols: number): { text: string; start: number }[] {
+  const limit = Math.max(1, cols);
   const rows: { text: string; start: number }[] = [];
   let lineStart = 0;
   for (const line of text.split("\n")) {
@@ -61,7 +62,11 @@ export function wrapPlain(text: string, cols: number): { text: string; start: nu
       while (j < line.length) {
         const ch = String.fromCodePoint(line.codePointAt(j)!);
         const cw = charWidth(ch.codePointAt(0)!);
-        if (w + cw > cols) break;
+        if (w + cw > limit) {
+          // Always consume at least one code point (e.g. a 2-col wide char when limit is 1).
+          if (j === i) j += ch.length;
+          break;
+        }
         if (ch === " ") lastSpace = j;
         w += cw; j += ch.length;
       }
