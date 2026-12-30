@@ -73,15 +73,19 @@ export interface CustomProviderConfig {
 
 /** Built-ins plus custom providers (a custom entry with a built-in id overrides it). */
 export function allProviders(custom: Record<string, CustomProviderConfig> = {}): ProviderDef[] {
-  const extra: ProviderDef[] = Object.entries(custom).map(([id, c]) => ({
-    id,
-    label: c.label ?? id,
-    kind: "openai-compatible",
-    env: c.apiKeyEnv,
-    baseURL: c.baseURL,
-    models: c.models ?? [],
-    local: !c.apiKeyEnv,
-  }));
+  if (!custom || typeof custom !== "object" || Array.isArray(custom)) return [...BUILTIN_PROVIDERS];
+  const extra: ProviderDef[] = [];
+  for (const [id, c] of Object.entries(custom)) {
+    if (!id.trim() || !c || typeof c !== "object" || Array.isArray(c)) continue;
+    const baseURL = typeof c.baseURL === "string" ? c.baseURL.trim() : "";
+    if (!baseURL) continue;
+    const env = typeof c.apiKeyEnv === "string" && c.apiKeyEnv.trim() ? c.apiKeyEnv.trim() : undefined;
+    const label = typeof c.label === "string" && c.label.trim() ? c.label.trim() : id;
+    const models = Array.isArray(c.models)
+      ? c.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+      : [];
+    extra.push({ id, label, kind: "openai-compatible", env, baseURL, models, local: !env });
+  }
   const ids = new Set(extra.map((p) => p.id));
   return [...BUILTIN_PROVIDERS.filter((p) => !ids.has(p.id)), ...extra];
 }
@@ -96,8 +100,11 @@ export function buildModel(p: ProviderDef, id: string, apiKey: string | undefine
     case "anthropic": return createAnthropic({ apiKey })(id);
     case "openai": return createOpenAI({ apiKey })(id);
     case "google": return createGoogleGenerativeAI({ apiKey })(id);
-    case "openai-compatible":
-      return createOpenAICompatible({ name: p.id, baseURL: baseURLOf(p)!, apiKey, includeUsage: true })(id);
+    case "openai-compatible": {
+      const baseURL = baseURLOf(p);
+      if (!baseURL) throw new Error(`Provider "${p.id}" is missing a baseURL.`);
+      return createOpenAICompatible({ name: p.id, baseURL, apiKey, includeUsage: true })(id);
+    }
   }
 }
 
@@ -107,28 +114,45 @@ async function getJson(url: string, headers: Record<string, string>, ms: number)
   return res.json();
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms);
+    timer.unref?.();
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
+}
+
 /** Live model ids from the provider's own catalog endpoint. Throws if unreachable. */
 export async function fetchModelIds(p: ProviderDef, apiKey: string | undefined, ms = 5000): Promise<string[]> {
   switch (p.kind) {
     case "gateway": {
-      const r = await createGateway({ apiKey }).getAvailableModels();
-      return r.models.filter((m) => !m.modelType || m.modelType === "language").map((m) => m.id);
+      const r = await withTimeout(createGateway({ apiKey }).getAvailableModels(), ms);
+      const list = Array.isArray(r?.models) ? r.models : [];
+      return list.filter((m) => !m.modelType || m.modelType === "language").map((m) => m.id).filter(Boolean);
     }
     case "anthropic": {
       const r = await getJson("https://api.anthropic.com/v1/models?limit=1000", { "x-api-key": apiKey ?? "", "anthropic-version": "2023-06-01" }, ms);
-      return r.data.map((m: { id: string }) => m.id);
+      const list = Array.isArray(r?.data) ? r.data : [];
+      return list.map((m: { id?: string }) => m.id).filter((id: unknown): id is string => typeof id === "string" && id.length > 0);
     }
     case "google": {
       const r = await getJson("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000", { "x-goog-api-key": apiKey ?? "" }, ms);
-      return r.models
+      const list = Array.isArray(r?.models) ? r.models : [];
+      return list
         .filter((m: { supportedGenerationMethods?: string[] }) => m.supportedGenerationMethods?.includes("generateContent"))
-        .map((m: { name: string }) => m.name.replace(/^models\//, ""));
+        .map((m: { name?: string }) => (typeof m.name === "string" ? m.name.replace(/^models\//, "") : ""))
+        .filter(Boolean);
     }
     case "openai":
     case "openai-compatible": {
-      const base = p.kind === "openai" ? "https://api.openai.com/v1" : baseURLOf(p)!;
+      const base = p.kind === "openai" ? "https://api.openai.com/v1" : baseURLOf(p);
+      if (!base) throw new Error(`Provider "${p.id}" is missing a baseURL.`);
       const r = await getJson(`${base.replace(/\/$/, "")}/models`, apiKey ? { authorization: `Bearer ${apiKey}` } : {}, ms);
-      return (r.data ?? r.models ?? []).map((m: { id?: string; name?: string }) => m.id ?? m.name).filter(Boolean);
+      const list = Array.isArray(r) ? r : Array.isArray(r?.data) ? r.data : Array.isArray(r?.models) ? r.models : [];
+      return list.map((m: { id?: string; name?: string }) => m?.id ?? m?.name).filter((id: unknown): id is string => typeof id === "string" && id.length > 0);
     }
   }
 }
