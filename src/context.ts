@@ -76,10 +76,12 @@ async function findProjectInstructions(dirs: string[]): Promise<PromptContext["p
 }
 
 export async function loadContext(root: string): Promise<Omit<PromptContext, "toolNames">> {
-  const [gitBranch, gitRoot] = await Promise.all([
+  const [revBranch, gitRoot] = await Promise.all([
     git(root, ["rev-parse", "--abbrev-ref", "HEAD"]),
     git(root, ["rev-parse", "--show-toplevel"]),
   ]);
+  // Freshly initialized repos with 0 commits fail rev-parse HEAD; fall back to symbolic-ref.
+  const gitBranch = revBranch ?? (gitRoot ? await git(root, ["symbolic-ref", "--short", "HEAD"]) : undefined);
   // git prints the real toplevel path, so compare against the real root (macOS /var -> /private/var).
   const realRoot = await realpath(root).catch(() => root);
   const [projectInstructions, memoryRaw, skills] = await Promise.all([

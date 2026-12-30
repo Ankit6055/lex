@@ -1,6 +1,6 @@
 import { tool } from "ai";
 import { z } from "zod";
-import { glob, stat } from "node:fs/promises";
+import { glob, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { ToolFactory } from "../types.ts";
 import { fileError, resolveInRoot, toRel } from "../util/fs.ts";
@@ -24,7 +24,8 @@ export const createLsTool: ToolFactory = (ctx) =>
     }),
     execute: async ({ path: p = ".", pattern = "*" }) => {
       try {
-        if (path.isAbsolute(pattern) || pattern.split(/[\\/]/).includes("..")) {
+        const pat = pattern.trim() || "*";
+        if (path.isAbsolute(pat) || pat.split(/[\\/]/).includes("..")) {
           return `Error: pattern must be relative to the directory and must not contain "..": ${pattern}`;
         }
         const { abs, rel, realRoot } = await resolveInRoot(ctx.root, p);
@@ -34,16 +35,20 @@ export const createLsTool: ToolFactory = (ctx) =>
         // Collect names first (cheap), then sort and stat only what we show.
         const names: string[] = [];
         let total = 0;
-        for await (const match of glob(pattern, { cwd: abs, exclude: (m: string) => hasIgnoredSegment(String(m)) })) {
+        for await (const match of glob(pat, { cwd: abs, exclude: (m: string) => hasIgnoredSegment(String(m)) })) {
           const m = String(match);
           if (hasIgnoredSegment(m)) continue;
           const full = path.resolve(abs, m);
           const relToRoot = toRel(realRoot, full);
           if (relToRoot === ".." || relToRoot.startsWith("../")) continue; // defensive: never list outside the root
+          // Also skip symlinks that resolve outside the project root.
+          const realEntry = await realpath(full).catch(() => full);
+          const relReal = path.relative(realRoot, realEntry);
+          if (relReal.startsWith("..") || path.isAbsolute(relReal)) continue;
           total++;
           if (names.length < 10_000) names.push(relToRoot);
         }
-        if (total === 0) return `(no entries in ${rel} matching ${pattern})`;
+        if (total === 0) return `(no entries in ${rel} matching ${pat})`;
         names.sort();
         const shown: string[] = [];
         for (const name of names.slice(0, LS_MAX_ENTRIES)) {

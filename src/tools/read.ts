@@ -6,6 +6,7 @@ import { fileError, looksBinary, resolveInRoot } from "../util/fs.ts";
 
 export const READ_MAX_LINES = 500;
 const READ_MAX_LINE_CHARS = 2000;
+export const READ_MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 const description = `Read a file; lines are prefixed with their line number. Output is capped at ${READ_MAX_LINES} lines: use offset/limit to page. Strip the prefixes before using text in edit.`;
 
@@ -22,6 +23,9 @@ export const createReadTool: ToolFactory = (ctx) =>
         const { abs, rel } = await resolveInRoot(ctx.root, p);
         const st = await stat(abs);
         if (st.isDirectory()) return `Error: ${rel} is a directory, not a file. Use ls to list it.`;
+        if (st.size > READ_MAX_FILE_BYTES) {
+          return `Error: ${rel} is too large to read directly (${(st.size / (1024 * 1024)).toFixed(1)} MB; cap is ${READ_MAX_FILE_BYTES / (1024 * 1024)} MB). Use grep or bash (head/tail) to inspect parts of it.`;
+        }
         if (await looksBinary(abs)) return `Error: ${rel} appears to be a binary file; read only handles text.`;
 
         const text = await readFile(abs, "utf8");

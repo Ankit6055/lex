@@ -46,9 +46,9 @@ export function resultSuffix(name: string, input: any, output: unknown): string 
       return ` → ${total ? total[1] : out.split("\n").filter((l) => /:\d+:/.test(l)).length} matches`;
     }
     case "bash": {
-      const m = out.match(/^exit (\d+)/m);
+      const m = out.match(/^exit (\d+)/);
       if (m) return ` → ${m[1] === "0" ? "exit 0" : pc.red(`exit ${m[1]}`)}`;
-      return /timed out/i.test(out) ? pc.red(" → timed out") : "";
+      return /^timed out/i.test(out) ? pc.red(" → timed out") : "";
     }
     case "write": return ` (${lineCount(input?.content)} lines)`;
     case "edit": return ` ${out.match(/\(\+\d+ −\d+\)/)?.[0] ?? `(+${lineCount(input?.new_string)} −${lineCount(input?.old_string)})`}`;

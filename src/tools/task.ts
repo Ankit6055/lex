@@ -90,22 +90,48 @@ export function createTaskTool(
   },
 ): Tool {
   const resolve = o.resolve ?? resolveModel;
-  // Resolved lazily (and once) per parent model; a failed lookup falls back to the parent model.
+  // Resolved lazily (and once) per (parent, cheap spec); failed lookups aren't permanently cached.
   const cheap = new Map<string, Promise<ResolvedModel | undefined>>();
 
-  async function explorerModel(): Promise<ResolvedModel> {
+  async function explorerModel(): Promise<{ model: ResolvedModel; parent: ResolvedModel }> {
     const parent = o.getModel();
     const spec = cheapModelSpec(parent);
-    if (!spec) return parent;
-    let p = cheap.get(spec);
+    if (!spec) return { model: parent, parent };
+    const key = `${parent.provider}\0${spec}`;
+    let p = cheap.get(key);
     if (!p) {
-      p = resolve(spec).catch(() => undefined);
-      cheap.set(spec, p);
+      p = resolve(spec).catch(() => {
+        cheap.delete(key);
+        return undefined;
+      });
+      cheap.set(key, p);
     }
-    return (await p) ?? parent;
+    return { model: (await p) ?? parent, parent };
   }
 
   const tools = { read: createReadTool(ctx), ls: createLsTool(ctx), grep: createGrepTool(ctx) };
+
+  async function runExploration(model: ResolvedModel, question: string, abortSignal?: AbortSignal): Promise<string> {
+    const agent = createAgent({ model, tools, instructions: EXPLORER_PROMPT, maxSteps: TASK_MAX_STEPS });
+    const messages: ModelMessage[] = [{ role: "user", content: question }];
+    const first = await runTurn(agent, messages, { signal: abortSignal });
+    if (first.aborted) return "Error: task was cancelled.";
+
+    let text = first.text.trim();
+    if (!text) {
+      // Hit the step budget mid-search: one tool-less call turns the findings so far into a summary.
+      const findings = transcript(first.responseMessages);
+      if (findings) {
+        const wrapUp = createAgent({ model, tools: {}, instructions: WRAP_UP_PROMPT, maxSteps: 1 });
+        const content = `Question: ${question}\n\nFindings so far:\n\n${findings}`;
+        const second = await runTurn(wrapUp, [{ role: "user", content }], { signal: abortSignal });
+        if (second.aborted) return "Error: task was cancelled.";
+        text = second.text.trim();
+      }
+    }
+    if (!text) return `Error: the explorer used all ${TASK_MAX_STEPS} steps without producing a summary. Try a narrower description.`;
+    return capChars(text, TASK_MAX_CHARS);
+  }
 
   return tool({
     description: DESCRIPTION,
@@ -116,26 +142,19 @@ export function createTaskTool(
       const question = description.trim();
       if (!question) return "Error: description is empty. Say what the explorer should investigate.";
       try {
-        const model = await explorerModel();
-        const agent = createAgent({ model, tools, instructions: EXPLORER_PROMPT, maxSteps: TASK_MAX_STEPS });
-        const messages: ModelMessage[] = [{ role: "user", content: question }];
-        const first = await runTurn(agent, messages, { signal: abortSignal });
-        if (first.aborted) return "Error: task was cancelled.";
-
-        let text = first.text.trim();
-        if (!text) {
-          // Hit the step budget mid-search: one tool-less call turns the findings so far into a summary.
-          const findings = transcript(first.responseMessages);
-          if (findings) {
-            const wrapUp = createAgent({ model, tools: {}, instructions: WRAP_UP_PROMPT, maxSteps: 1 });
-            const content = `Question: ${question}\n\nFindings so far:\n\n${findings}`;
-            const second = await runTurn(wrapUp, [{ role: "user", content }], { signal: abortSignal });
-            if (second.aborted) return "Error: task was cancelled.";
-            text = second.text.trim();
+        const { model, parent } = await explorerModel();
+        try {
+          return await runExploration(model, question, abortSignal);
+        } catch (e) {
+          if (abortSignal?.aborted) return "Error: task was cancelled.";
+          const msg = errorText(e);
+          // If the cheap model isn't available on the user's account, fall back to the parent model.
+          if (model !== parent && /\b404\b|not[ _-]?found|does not exist|model/i.test(msg)) {
+            cheap.delete(`${parent.provider}\0${model.spec}`);
+            return await runExploration(parent, question, abortSignal);
           }
+          throw e;
         }
-        if (!text) return `Error: the explorer used all ${TASK_MAX_STEPS} steps without producing a summary. Try a narrower description.`;
-        return capChars(text, TASK_MAX_CHARS);
       } catch (e) {
         if (abortSignal?.aborted) return "Error: task was cancelled.";
         return `Error: explorer failed: ${errorText(e)}`;

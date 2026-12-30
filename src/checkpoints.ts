@@ -26,7 +26,7 @@ export interface Checkpoints {
 export function createCheckpoints(root: string): Checkpoints {
   const gitDir = path.join(configDir(), "checkpoints", createHash("sha256").update(root).digest("hex").slice(0, 16));
   const git = (...args: string[]) =>
-    run("git", ["--git-dir", gitDir, "--work-tree", root, "-c", "user.name=lex", "-c", "user.email=lex@localhost", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", ...args], { cwd: root, maxBuffer: 64 << 20 });
+    run("git", ["--git-dir", gitDir, "--work-tree", root, "-c", "user.name=lex", "-c", "user.email=lex@localhost", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.quotepath=false", ...args], { cwd: root, maxBuffer: 64 << 20 });
   const stack: { label: string; commit: string }[] = [];
   let pending: { label: string; commit: string } | null = null;
   let ready: Promise<boolean> | null = null;
@@ -76,19 +76,23 @@ export function createCheckpoints(root: string): Checkpoints {
     },
 
     async undo() {
-      const cp = stack.pop();
+      const cp = stack[stack.length - 1];
       if (!cp) return null;
       await git("add", "-A");
-      const changed = (await git("diff", "--cached", "--name-status", "--no-renames", cp.commit)).stdout.trim().split("\n").filter(Boolean);
+      const { stdout } = await git("diff", "--cached", "--name-status", "--no-renames", "-z", cp.commit);
+      const parts = stdout.split("\0");
       const removed: string[] = [], restored: string[] = [];
-      for (const line of changed) {
-        const [status, file] = line.split("\t") as [string, string];
+      for (let i = 0; i + 1 < parts.length; i += 2) {
+        const status = parts[i]!;
+        const file = parts[i + 1]!;
+        if (!status || !file) continue;
         if (status === "A") removed.push(file);   // created after the checkpoint
         else restored.push(file);                 // modified or deleted since
       }
-      for (const f of removed) await rm(path.join(root, f), { force: true });
+      for (const f of removed) await rm(path.join(root, f), { force: true, recursive: true });
       if (restored.length) await git("checkout", cp.commit, "--", ...restored);
       await git("reset", "-q", cp.commit);
+      stack.pop();
       return { label: cp.label, restored, removed };
     },
   };

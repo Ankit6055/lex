@@ -3,6 +3,7 @@ import path from "node:path";
 import { tool } from "ai";
 import { z } from "zod";
 import type { ToolFactory } from "../types.ts";
+import { serialize } from "../util/serialize.ts";
 
 export const MEMORY_MAX_CHARS = 4_000;
 const FACT_MAX_CHARS = 500;
@@ -36,31 +37,32 @@ export const createRememberTool: ToolFactory = (ctx) =>
     inputSchema: z.object({
       fact: z.string().describe("One short sentence"),
     }),
-    execute: async ({ fact }) => {
-      try {
-        let clean = fact.replace(/\s+/g, " ").trim();
-        if (!clean) return "Error: fact is empty.";
-        if (clean.length > FACT_MAX_CHARS) clean = `${clean.slice(0, FACT_MAX_CHARS)}…`;
-
-        await mkdir(path.dirname(ctx.memoryPath), { recursive: true });
-        let existing = "";
+    execute: async ({ fact }) =>
+      serialize(async () => {
         try {
-          existing = await readFile(ctx.memoryPath, "utf8");
+          let clean = fact.replace(/\s+/g, " ").trim();
+          if (!clean) return "Error: fact is empty.";
+          if (clean.length > FACT_MAX_CHARS) clean = `${clean.slice(0, FACT_MAX_CHARS)}…`;
+
+          await mkdir(path.dirname(ctx.memoryPath), { recursive: true });
+          let existing = "";
+          try {
+            existing = await readFile(ctx.memoryPath, "utf8");
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+
+          const bullet = `- (${today()}) ${clean}`;
+          const base = existing.replace(/\s+$/, "");
+          // -1 leaves room for the trailing newline.
+          const { text, dropped } = capMemory(base ? `${base}\n${bullet}` : bullet, MEMORY_MAX_CHARS - 1);
+          await writeFile(ctx.memoryPath, `${text}\n`, "utf8");
+
+          const rel = path.relative(ctx.root, ctx.memoryPath) || ctx.memoryPath;
+          const note = dropped ? ` Dropped ${dropped} oldest ${dropped === 1 ? "entry" : "entries"} to stay under ${MEMORY_MAX_CHARS} chars.` : "";
+          return `Remembered in ${rel}: ${clean}${note}`;
         } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          return `Error: could not save memory: ${(err as Error).message}`;
         }
-
-        const bullet = `- (${today()}) ${clean}`;
-        const base = existing.replace(/\s+$/, "");
-        // -1 leaves room for the trailing newline.
-        const { text, dropped } = capMemory(base ? `${base}\n${bullet}` : bullet, MEMORY_MAX_CHARS - 1);
-        await writeFile(ctx.memoryPath, `${text}\n`, "utf8");
-
-        const rel = path.relative(ctx.root, ctx.memoryPath) || ctx.memoryPath;
-        const note = dropped ? ` Dropped ${dropped} oldest ${dropped === 1 ? "entry" : "entries"} to stay under ${MEMORY_MAX_CHARS} chars.` : "";
-        return `Remembered in ${rel}: ${clean}${note}`;
-      } catch (err) {
-        return `Error: could not save memory: ${(err as Error).message}`;
-      }
-    },
+      }),
   });

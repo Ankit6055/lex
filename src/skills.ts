@@ -67,7 +67,7 @@ function parseFrontmatter(lines: string[]): Record<string, string> {
 
 /** Split SKILL.md into name, description and body. Falls back to `dirName` and the first body line. */
 export function parseSkill(text: string, dirName: string): ParsedSkill {
-  const src = text.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
+  const src = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   let meta: Record<string, string> = {};
   let body = src;
   const fm = src.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/);

@@ -16,28 +16,37 @@ type Catalog = { data?: { id: string; pricing?: { input?: string; output?: strin
 
 let catalog: Promise<Map<string, Price>> | undefined;
 
-/** Load prices once per process. Resolves to an empty map if the catalog can't be reached. */
+/** Load prices once per process. Resolves to an empty map if the catalog can't be reached (not permanently cached). */
 export function loadPrices(): Promise<Map<string, Price>> {
   catalog ??= fetch(CATALOG_URL, { signal: AbortSignal.timeout(8000) })
-    .then((r) => (r.ok ? (r.json() as Promise<Catalog>) : ({ data: [] } as Catalog)))
+    .then((r) => {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return r.json() as Promise<Catalog>;
+    })
     .then((body) => {
       const map = new Map<string, Price>();
       for (const m of body.data ?? []) {
         const input = Number(m.pricing?.input), output = Number(m.pricing?.output);
         if (Number.isFinite(input) && Number.isFinite(output)) {
-          map.set(m.id, { input, output, cacheRead: m.pricing?.input_cache_read ? Number(m.pricing.input_cache_read) : undefined });
+          const cacheRaw = m.pricing?.input_cache_read !== undefined ? Number(m.pricing.input_cache_read) : undefined;
+          map.set(m.id, { input, output, cacheRead: cacheRaw !== undefined && Number.isFinite(cacheRaw) ? cacheRaw : undefined });
         }
       }
       return map;
     })
-    .catch(() => new Map());
+    .catch(() => {
+      catalog = undefined;
+      return new Map();
+    });
   return catalog;
 }
 
 /** The gateway id a spec is priced as, "local" for free local models, or undefined if unknown. */
 export function priceKey(spec: string, localProviders: Set<string> = new Set(BUILTIN_PROVIDERS.filter((p) => p.local).map((p) => p.id))): string | undefined {
   const colon = spec.indexOf(":");
+  if (colon <= 0) return undefined;
   const provider = spec.slice(0, colon), id = spec.slice(colon + 1);
+  if (!id) return undefined;
   if (localProviders.has(provider)) return "local";
   if (provider === "gateway" || provider === "openrouter") return id;
   const creator = CREATOR[provider];

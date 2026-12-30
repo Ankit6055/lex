@@ -3,7 +3,7 @@ import { z } from "zod";
 import { readFile, writeFile } from "node:fs/promises";
 import pc from "picocolors";
 import type { ToolFactory } from "../types.ts";
-import { fileError, resolveInRoot } from "../util/fs.ts";
+import { fileError, looksBinary, resolveInRoot } from "../util/fs.ts";
 import { refusalMessage } from "../approval.ts";
 import { serialize } from "../util/serialize.ts";
 
@@ -65,6 +65,7 @@ export const createEditTool: ToolFactory = (ctx) =>
           if (old_string === "") return "Error: old_string is empty. To create a file use write; to insert text, include a nearby line in old_string.";
           if (old_string === new_string) return "Error: old_string and new_string are identical, so there is nothing to change.";
           const { abs, rel } = await resolveInRoot(ctx.root, p);
+          if (await looksBinary(abs)) return `Error: ${rel} appears to be a binary file; edit only handles text.`;
           const before = await readFile(abs, "utf8");
 
           const count = countOccurrences(before, old_string);

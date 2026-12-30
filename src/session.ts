@@ -86,7 +86,8 @@ export async function createSession(o: {
 
     async turn(input, t = {}) {
       const before = messages.length;
-      const content = notes.length ? `${notes.splice(0).join("\n")}\n\n${input}` : input;
+      const consumedNotes = notes.splice(0);
+      const content = consumedNotes.length ? `${consumedNotes.join("\n")}\n\n${input}` : input;
       messages.push({ role: "user", content });
       await checkpoints?.before(input.replace(/\s+/g, " ").slice(0, 60));
       try {
@@ -105,7 +106,18 @@ export async function createSession(o: {
         result.usage.models = used;
         if (result.aborted) {
           // Keep finished work, and record the cancel so the model doesn't resume the request later.
-          messages.push(...dropDanglingToolCalls(result.responseMessages), { role: "assistant", content: CANCELLED_NOTE });
+          // Merge into a trailing assistant message to avoid consecutive assistant messages.
+          const cleaned = dropDanglingToolCalls(result.responseMessages);
+          const last = cleaned[cleaned.length - 1];
+          if (last?.role === "assistant") {
+            const merged = typeof last.content === "string"
+              ? `${last.content}\n\n${CANCELLED_NOTE}`
+              : [...last.content, { type: "text" as const, text: `\n\n${CANCELLED_NOTE}` }];
+            cleaned[cleaned.length - 1] = { ...last, content: merged };
+            messages.push(...cleaned);
+          } else {
+            messages.push(...cleaned, { role: "assistant", content: CANCELLED_NOTE });
+          }
         } else {
           messages.push(...result.responseMessages);
         }
@@ -120,7 +132,7 @@ export async function createSession(o: {
         return result;
       } catch (e) {
         messages.length = before;
-        if (content !== input) notes.unshift(content.slice(0, content.length - input.length).trim()); // keep notes for the retry
+        if (consumedNotes.length) notes.unshift(...consumedNotes); // keep notes for the retry
         throw e;
       } finally {
         await checkpoints?.after();
